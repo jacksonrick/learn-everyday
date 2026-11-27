@@ -31,7 +31,7 @@
 - **先教后练、先考学过的**：语文组词题前一半名额给「当天认读的字」，其后才是到期字、其它已学字，全库兜底封顶一半；英语词义选择按 到期 → 已学 → 未学 排序。**没教过就考，孩子只能瞎蒙**，新增题型照这个顺序取候选。
 - **复习队列和错题本的 `item_id` 必须是题库主键**：用 `taskgen.item_key(item)`（优先 `ref_id`；数学计算题是 `md5(kind+topic)` 知识点哈希）。绝不能存 payload 里的 `item_id`（那是当天第几题）。新增题型记得写 `ref_id`。
 - **错题重练与当天题去重**：数学（`kind == 'math'`）比 `stem` 不比 `item_key()`（哈希按知识点聚合，会误删成半数），见 `_dedupe_key()`。
-- **错题只能靠重做关闭**：①当天重练累计答对 2 次（`submit._upsert_wrong`）；②错题本专项订正 `/client/wrong-practice/*` 答对 1 次。题目由 `wrong_item.snapshot_json` 还原；快照残缺的要在列表提示「再做一次原题后就能订正」，别留点不动的死按钮。
+- **错题只能靠重做关闭**：①当天重练累计答对 2 次（`submit._upsert_wrong`）；②错题本专项订正 `/client/wrong-practice/*` 答对 1 次。题目由 `wrong_item.snapshot_json` 还原；快照残缺的要在列表提示「再做一次原题后就能订正」，别留点不动的死按钮。**当天的错题当天不许订正**：`Me.tsx` 的 `fixLocked()` 比对 `last_wrong_at` 与服务器当天日期（`client-prefs.server_now`），当天错的按钮显示「明天再订」，纯前端闸门，后端不拦。
 - **古诗与朗读卡不判分**：`NO_SCORE_KINDS`（poem）/ `NO_SCORE_TYPES`（word_read/phoneme_read/char_read）不进总分、不进错题本、不发积分。朗读提交 `READ_ANSWER`（`__read__`）后**必须记 SRS**——朗读是新字词唯一的「学过」入口，不记第二天会当新内容重发。判断一律用 type/kind 白名单。客户端朗读/认读卡要停留 `quiz.tsx` 的 `READ_MIN_SECONDS`（10s）才能点「下一个」，防连点刷完。
 - **物理删除**：模型没有 `enabled`，删除即 `db.session.delete()`，不做软删除。
 - **奖励可以删，兑换记录不跟着删**：`redemption.reward_id` 可空，另有 `reward_name / reward_icon` 快照（下单时写入）。删除奖励时先看有没有 `pending` 申请（有就 409 拒绝），历史记录只把 `reward_id` 断成 NULL、名称靠快照显示——不能级联删，积分流水 `ref_type='redemption'` 还指着它。兑换申请本身支持**物理删除**（`DELETE /admin/redemptions/<id>`）：pending/rejected 直接删；approved 视为兑换从未发生——删扣分流水 + 库存 ≥0 时退 1 + 重滚余额，删 approved 也会让兑换间隔锁失去这条基准。

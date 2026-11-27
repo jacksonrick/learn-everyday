@@ -471,6 +471,22 @@ function reasonLabel(reason: string, note: string) {
   return reason
 }
 
+/** 后端时间串（UTC ISO 或服务器本地时间）→ 本地日期 'YYYY-MM-DD'，非法返回 '' */
+function dayOf(value?: string | null) {
+  if (!value) return ''
+  const t = new Date(value)
+  return Number.isNaN(t.getTime()) ? '' : todayStr(t)
+}
+
+/**
+ * 当天错的题当天不许订正：刚看完讲解就重做，孩子背的是答案，不是会了。
+ * 隔一天再回来做，才是真的记住。放行条件是 last_wrong_at 的日期早于今天。
+ */
+function fixLocked(lastWrongAt: string | null | undefined, today: string) {
+  const day = dayOf(lastWrongAt)
+  return !!day && day >= today
+}
+
 function WrongTab({ childId }: { childId: number | null }) {
   const qc = useQueryClient()
   const [subject, setSubject] = useState<string>('all')
@@ -489,11 +505,24 @@ function WrongTab({ childId }: { childId: number | null }) {
     enabled: !!childId,
   })
 
+  // 「今天」用服务器时间算（与时间守卫共用 client-prefs 缓存），
+  // 孩子把平板日期改到明天也换不出提前订正的资格
+  const { data: prefs } = useQuery({
+    queryKey: ['client-prefs'],
+    queryFn: () => api.get<any>('/client/prefs'),
+    staleTime: 5 * 60 * 1000,
+  })
+  const today = dayOf(prefs?.server_now) || todayStr()
+
   if (isLoading) return <Skeleton className="h-64 w-full" />
 
   const list: any[] = data ?? []
   const practiceMap = new Map((practice?.items ?? []).map((i: any) => [i.wrong_id, i]))
-  const fixableCount = practiceMap.size
+  const fixableItems: any[] = ((practice?.items ?? []) as any[]).filter(
+    (i) => !fixLocked(i.last_wrong_at, today),
+  )
+  const fixableCount = fixableItems.length
+  const waitingCount = practiceMap.size - fixableCount
 
   if (queue) {
     return (
@@ -532,9 +561,13 @@ function WrongTab({ childId }: { childId: number | null }) {
             size="sm"
             className="ml-auto"
             disabled={fixableCount === 0}
-            onClick={() => setQueue(practice?.items ?? [])}
+            onClick={() => setQueue(fixableItems)}
           >
-            {fixableCount > 0 ? `订正这 ${fixableCount} 道` : '暂无可订正'}
+            {fixableCount > 0
+              ? `订正这 ${fixableCount} 道`
+              : waitingCount > 0
+                ? '明天再订正'
+                : '暂无可订正'}
           </Button>
         )}
       </div>
@@ -543,31 +576,38 @@ function WrongTab({ childId }: { childId: number | null }) {
         <EmptyState icon="✨" title="没有错题" description="答错的题会自动收进来" />
       ) : (
         <>
-          <p className="px-1 text-xs text-ink-soft">错题要重新做一遍并且答对才会从这里毕业</p>
+          <p className="px-1 text-xs text-ink-soft">
+            错题要重新做一遍并且答对才会从这里毕业；当天错的题留到第二天再订正
+          </p>
           <div className="space-y-2">
             {list.map((w: any) => {
               const item = practiceMap.get(w.id)
+              const locked = fixLocked(w.last_wrong_at, today)
               const meta = SUBJECT_META[w.subject as Subject]
               return (
-                <Card key={w.id} className="flex items-start gap-3 p-4">
+                <Card key={w.id} className={cn('flex items-start gap-3 p-4', locked && 'opacity-75')}>
                   <span className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-persimmon-soft text-lg">
                     {meta?.emoji ?? '📘'}
                   </span>
                   <div className="min-w-0 flex-1">
                     <p className="truncate text-sm">{w.ref_text}</p>
                     <p className="mt-1 text-xs text-ink-soft">
-                      错 {w.wrong_count} 次 · {w.last_wrong_at?.slice(0, 10)}
+                      错 {w.wrong_count} 次 · {dayOf(w.last_wrong_at) || w.last_wrong_at?.slice(0, 10)}
                       {w.correct_streak > 0 ? ` · 已答对 ${w.correct_streak} 次` : ''}
-                      {!item && ' · 再做一次原题后就能订正'}
+                      {locked
+                        ? ' · 今天刚错，明天再订正'
+                        : !item
+                          ? ' · 再做一次原题后就能订正'
+                          : ''}
                     </p>
                   </div>
                   <Button
                     size="sm"
-                    variant={item ? 'default' : 'outline'}
-                    disabled={!item}
+                    variant={item && !locked ? 'default' : 'outline'}
+                    disabled={!item || locked}
                     onClick={() => setQueue([item])}
                   >
-                    去订正
+                    {locked ? '明天再订' : '去订正'}
                   </Button>
                 </Card>
               )
