@@ -59,12 +59,51 @@ const TAB_FIELDS: { value: string; label: string; keys: string[] }[] = [
       'english_sentence_count',
     ],
   },
+  { value: 'difficulty', label: '难度', keys: [] },
+  {
+    value: 'points',
+    label: '积分',
+    keys: [
+      'redeem_interval_days',
+      'streak_bonus_days',
+      'streak_bonus_points',
+      'point_per_subject',
+      'point_per_excellent',
+      'point_checkin',
+      'point_wrong_fix',
+    ],
+  },
   {
     value: 'misc',
     label: '其它',
-    keys: ['retry_count', 'srs_backlog_threshold', 'srs_new_floor', 'redeem_interval_days', 'streak_bonus_days', 'streak_bonus_points', 'point_per_subject', 'point_per_excellent', 'point_checkin', 'point_wrong_fix'],
+    keys: ['retry_count', 'srs_backlog_threshold', 'srs_new_floor'],
   },
 ]
+
+// 难度比例：5 档，合计必须 100，0 = 当天不出该难度
+const LEVELS = ['容易', '较易', '中等', '较难', '困难']
+const DEFAULT_RATIOS = [10, 40, 30, 15, 5]
+const DIFFICULTY_SUBJECTS: { key: string; label: string; hint: string }[] = [
+  { key: 'difficulty_chinese', label: '语文', hint: '认读新字、组词题、看拼音选字、古诗' },
+  { key: 'difficulty_math', label: '数学', hint: '计算题（按出题规则的难度档）与应用题' },
+  { key: 'difficulty_english', label: '英语', hint: '单词朗读、词义选择、组句；音标没有难度标签，不参与' },
+]
+
+/** 表单里的 5 个比例（可能是字符串，保存前再校验） */
+const ratioValues = (value: any): (number | string)[] =>
+  Array.isArray(value) && value.length === LEVELS.length ? value : DEFAULT_RATIOS
+
+const ratioTotal = (value: any): number =>
+  ratioValues(value).reduce<number>((sum, n) => sum + (Number(n) || 0), 0)
+
+/** 五个比例是否合法：都是 0~100 的整数且合计 100 */
+const ratioError = (value: any): string => {
+  const nums = ratioValues(value).map((n) => Number(n))
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 100)) return '只能填 0~100 的整数'
+  const total = nums.reduce((a, b) => a + b, 0)
+  if (total !== 100) return `合计必须是 100，当前是 ${total}`
+  return ''
+}
 
 const SWITCHES: { key: string; label: string; hint: string }[] = [
   { key: 'srs_enabled', label: '遗忘曲线复习', hint: '按 1/2/4/7/15/30 天安排复习；关掉后每天全库随机，不再安排旧内容回访' },
@@ -88,6 +127,15 @@ export default function SettingsPage() {
     if (data) setForm({ ...data, ai_api_key: '' })
   }, [data])
 
+  /** 改某一档的比例；保留原始输入串，方便边填边改 */
+  const setRatio = (key: string, index: number, value: string) => {
+    setForm((f: any) => {
+      const next = [...ratioValues(f[key])]
+      next[index] = value
+      return { ...f, [key]: next }
+    })
+  }
+
   const aiPayload = () => {
     const payload: Record<string, any> = {
       ai_provider: form.ai_provider || 'deepseek',
@@ -100,10 +148,18 @@ export default function SettingsPage() {
     return payload
   }
 
-  /** 只保存「每日任务量与积分」卡片：各题型数量、积分规则与开关 */
+  /** 只保存「每日任务量与积分」卡片：各题型数量、难度比例、积分规则与开关 */
   const save = async () => {
-    setTaskBusy(true)
     const payload: Record<string, any> = {}
+    for (const sub of DIFFICULTY_SUBJECTS) {
+      const message = ratioError(form[sub.key])
+      if (message) {
+        toast.error(`${sub.label}难度比例：${message}`)
+        return
+      }
+      payload[sub.key] = ratioValues(form[sub.key]).map((n) => Number(n))
+    }
+    setTaskBusy(true)
     NUMBERS.forEach((n) => (payload[n.key] = Number(form[n.key]) || 0))
     SWITCHES.forEach((s) => (payload[s.key] = !!form[s.key]))
     payload.client_time_start = String(form.client_time_start ?? '').trim()
@@ -171,24 +227,63 @@ export default function SettingsPage() {
           </TabsList>
           {TAB_FIELDS.map((tab) => (
             <TabsContent key={tab.value} value={tab.value} className="space-y-4">
-              <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-                {tab.keys.map((key) => {
-                  const field = NUMBERS.find((n) => n.key === key)
-                  if (!field) return null
-                  return (
-                    <div key={key} className="space-y-1.5">
-                      <Label>{field.label}</Label>
-                      <Input
-                        type="number"
-                        min={0}
-                        value={form[key] ?? 0}
-                        onChange={(e) => setForm({ ...form, [key]: e.target.value })}
-                      />
-                      {field.hint && <p className="text-xs text-muted-foreground">{field.hint}</p>}
-                    </div>
-                  )
-                })}
-              </div>
+              {tab.value === 'difficulty' ? (
+                <div className="space-y-3">
+                  <p className="text-xs leading-relaxed text-muted-foreground">
+                    各学科每天新题的难度按这 5 个比例抽取，合计必须是 100；填 0 表示当天不出该难度。
+                    只作用在新题上，到期复习与错题重练不按比例（该复习的必须复习）。
+                    题库或出题规则里没有某个难度的内容时，配额会让给其它难度；允许的档里一条都没有时，该题型当天会少题甚至不出题。
+                  </p>
+                  {DIFFICULTY_SUBJECTS.map((sub) => {
+                    const values = ratioValues(form[sub.key])
+                    const total = ratioTotal(form[sub.key])
+                    return (
+                      <div key={sub.key} className="rounded-xl border border-border bg-muted/30 p-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="text-sm font-medium">{sub.label}</p>
+                            <p className="mt-0.5 text-xs text-muted-foreground">{sub.hint}</p>
+                          </div>
+                          <Badge variant={total === 100 ? 'success' : 'danger'}>合计 {total} / 100</Badge>
+                        </div>
+                        <div className="mt-3 grid gap-3 sm:grid-cols-5">
+                          {LEVELS.map((lv, index) => (
+                            <div key={lv} className="space-y-1.5">
+                              <Label>{lv}</Label>
+                              <Input
+                                type="number"
+                                min={0}
+                                max={100}
+                                value={values[index] ?? 0}
+                                onChange={(e) => setRatio(sub.key, index, e.target.value)}
+                              />
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                  {tab.keys.map((key) => {
+                    const field = NUMBERS.find((n) => n.key === key)
+                    if (!field) return null
+                    return (
+                      <div key={key} className="space-y-1.5">
+                        <Label>{field.label}</Label>
+                        <Input
+                          type="number"
+                          min={0}
+                          value={form[key] ?? 0}
+                          onChange={(e) => setForm({ ...form, [key]: e.target.value })}
+                        />
+                        {field.hint && <p className="text-xs text-muted-foreground">{field.hint}</p>}
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
               {tab.value === 'misc' && (
                 <div className="space-y-4 border-t border-border pt-4">
                   <div className="grid gap-4 sm:grid-cols-2">
@@ -228,8 +323,8 @@ export default function SettingsPage() {
           ))}
         </Tabs>
         <p className="mt-4 rounded-xl bg-muted/60 px-3 py-2 text-xs leading-relaxed text-muted-foreground">
-          各题型数量填 0 表示当天不出该题型。新题难度按 10/40/30/15/5 的比例抽取，复习题与错题重练不按比例
-          （该复习的必须复习）；开启「遗忘曲线复习」后，到期的旧字词会优先安排进每天的认读卡、朗读卡和选择题。
+          各题型数量填 0 表示当天不出该题型。新题难度按「难度」标签里各学科配置的比例抽取（默认 10/40/30/15/5），
+          复习题与错题重练不按比例（该复习的必须复习）；开启「遗忘曲线复习」后，到期的旧字词会优先安排进每天的认读卡、朗读卡和选择题。
           朗读与认读只记录完成、不计入得分。
         </p>
 

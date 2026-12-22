@@ -40,7 +40,7 @@
 
 ## 出题
 
-- **每日题量后台可配**（`settings.py` 的 `DEFAULTS`；设置页按语/数/英/其它四个 Tab；0 = 当天不出该题型）：
+- **每日题量后台可配**（`settings.py` 的 `DEFAULTS`；设置页按语/数/英/难度/积分/其它六个 Tab；0 = 当天不出该题型）：
   语文 认读 5 / 组词 5 / 看拼音选字 3 / 古诗 1（`chinese_read / chinese_word / chinese_pinyin / chinese_poem`）；
   数学 计算题 15 / 应用题 2（`math_calc / math_app`）；
   英语 朗读 10 / 音标朗读 2 / 音标选词 2 / 看中选英 2 / 看英选中 2 / 组句 1（`english_word_read / english_phoneme_read / english_phoneme_pick / english_word_choice / english_meaning_choice / english_sentence_count`）；
@@ -49,14 +49,13 @@
 - **题型交错**：`taskgen._interleave()` 把朗读/认读卡和判分题按 2:1 穿插，古诗（recite）单独留在最后。连着看十张卡最容易走神。
 - **干扰项必须唯一**：英语选项排除同义/包含释义（`_meanings_clash`，dance 与 dancing 都译"跳舞"）；音标例词建 `_phoneme_index()`，含目标音素或跨音标复用的词不当干扰项（book 同时是 /b/ 和 /ʊ/ 的例词）。
 - **数学跨天不重出**：`_recent_items()` 回看 3 天，题干相同（计算题）或 `ref_id` 相同（应用题）的跳过；凑不够时允许重复，题量优先。
-- **数学自适应一档**：近 3 天均分 ≥92 难度中心上移一档、≤65 下移一档（`_math_center()`），样本不足两天不判断。
+- **难度比例后台可配**：`difficulty_chinese / difficulty_math / difficulty_english`（后台「系统设置 → 每日任务量与积分 → 难度」），各 5 个数（容易/较易/中等/较难/困难）、合计必须 100、0 = 当天不出该难度；保存时整批校验，不合法就整批拒绝（`settings.clean_difficulty`）。出题一律读配置：`taskgen._weights(subject)` → `level.weights()` 折成权重；**配 0 的档整档排除**（`allowed_only` / `split` / `pick_one` / `take_by_quota` 里连补题都不拿它顶数）。到期复习与错题重练不按比例；英语音标没有 `level` 列，不参与。允许的档里没有内容时该题型会少题甚至不出题（数学计算题按规则档位分桶，最容易踩这个）。
 - **应用题 term 允许为空**：内置题库常常不填学期，取题按 `grade_id` 查、学期精确匹配优先，空学期不能被筛成 0 道。
 - **兑换间隔锁**：`client._redeem_lock()` 以最近一次 `approved` 兑换为基准算下次可兑日期；`POST /client/redemptions` 服务端强校验（409），`GET /client/rewards` 下发 `redeem_lock_until` 供前端置灰按钮。被拒/锁定期只看 approved，pending 和 rejected 不算。
 - **同时只能有一个待审批**：`redeem()` 里已存在 `pending` 记录就 409（提示带奖励名快照）；前端 `Me.tsx` 按 `pending` 非空置灰全部兑换按钮（「等待审批中」）。审批通过/拒绝后才能再次申请。
 - **客户端可用时间段**：`client_time_start / client_time_end`（HH:MM，两项都有值才生效；开始晚于结束视为跨午夜）。`/client/prefs` 连同 `server_now` 下发，前端 `components/client/time-guard.tsx`（挂在 `ClientLayout` 末尾）用服务器时间校准本机偏差，时间段之外盖全屏遮罩（z-[100]）无法关闭，每 30 秒复查到点自动放行。改动判断逻辑时记住：判断只在遮罩组件里做，服务端不做时段拦截。
-- **等级只有一份定义**：`level.py` 的 `LEVELS` + `RATIOS`（10/40/30/15/5）+ `CENTER_WEIGHTS` + `GRADE_LEVEL`（1、2 年级容易 … 6 年级困难）。六张题库表的 `level` 列都靠它归一，别复制比例常量。新题走 `level.split(pool, n, rng, weights=...)` / `pick_one()`；**复习题和错题重练不按比例**。某档题库空了配额自动回补（数学同一学期常全在一档，这是正常的）。导入用 `from_grade()` 折算，不直接写 grade。
-- **难度中心跟孩子年级走**：语文英语的题量配额用 `level.ratios_for(孩子年级档)`（钟形，三年级约 24/32/24/13/6），`RATIOS` 只在没有年级参照时兜底。这样三年级的孩子不会有一大截五、六年级的字词混进来。
-- **只有数学看年级学期**：语文英语题库不关联年级学期，仍从全库取（只是按上面的难度中心加权）；数学严格 `grade_id + term`，仅当该学期没配规则时退到本年级其他学期。别给语文英语加回年级过滤。
+- **等级只有一份定义**：`level.py` 的 `LEVELS` + `RATIOS`（没配时的兜底 10/40/30/15/5）+ `GRADE_LEVEL`（1、2 年级容易 … 6 年级困难）。六张题库表的 `level` 列都靠它归一，别复制比例常量。新题走 `level.split(pool, n, rng, weights=...)` / `pick_one()`；**已按优先级排好序的候选队列**（组词题、看拼音选字、英语词义选择）走 `level.take_by_quota(candidates, n, weights, level_of=...)`——配额内保持原顺序，不打乱「先教后练」；**复习题和错题重练不按比例**。某档题库空了配额自动回补（数学同一学期常全在一档，这是正常的）。导入用 `from_grade()` 折算，不直接写 grade。
+- **只有数学看年级学期**：语文英语题库不关联年级学期，仍从全库取（只是按上面的难度比例加权）；数学严格 `grade_id + term`，仅当该学期没配规则时退到本年级其他学期。别给语文英语加回年级过滤。
 - **组词题**：题字按「当天认读的字（前一半名额）→ 到期字 → 其它已学字 → 全库兜底」取，答案是词里的另一个字；干扰项按词内真实读音取同音字，并排除一切能与题字拼成词的字（否则两个答案）。
 - **看拼音选字**：`pinyin_choice`，题干是拼音、选项是单字。同音字（拼音完全相同）不进选项，否则两个答案；**同音异调**（huā/huá）优先当干扰项，考的就是声调。前端 `quiz.tsx` 的 `isPinyinChoice` 必须继续挡住「大字渲染」，不然答案直接印在题干上方。
 - **数学**：`mathgen.GENERATORS` 注册表，`math_rule.generator` 存键名、`params_json` 存区间参数，`GENERATOR_SPECS` 声明可调参数。新增题型 = `@register` + 注册参数 + 加规则数据，前端自动出现。
@@ -83,7 +82,7 @@
 
 ## 已删字段 / 旧接口（别加回来）
 
-`chinese_char / poem / english_word / english_sentence` 的 `grade_id` + `term`；`unit`（`math_question.unit` 是答案单位，保留）；9 张表的 `sort_order`；`enabled`；`english_word.kind`；`math_rule.weight`；`math_question.difficulty`；`ai_enabled`；`POST /client/wrong-items/<id>/master`。对应迁移函数在 `seed/seed.py`（`_drop_legacy_*` 系列）。
+`chinese_char / poem / english_word / english_sentence` 的 `grade_id` + `term`；`unit`（`math_question.unit` 是答案单位，保留）；9 张表的 `sort_order`；`enabled`；`english_word.kind`；`math_rule.weight`；`math_question.difficulty`；`ai_enabled`；`POST /client/wrong-items/<id>/master`；`level.ratios_for / level.shift` 与 `taskgen._center / _math_center / _recent_accuracy`（按年级的钟形难度、数学自适应上下挪档——已被后台难度配置取代）。对应迁移函数在 `seed/seed.py`（`_drop_legacy_*` 系列）。
 
 ## 开发约定
 
@@ -120,14 +119,3 @@ cd web && npm run build               # 生产构建，Flask 单端口托管
 cd web && npx tsc --noEmit            # 类型检查
 rm -f db.sqlite db.sqlite-wal db.sqlite-shm && cd api && .venv/bin/python run.py   # 重置数据库（删学习记录）
 ```
-
-## 容器部署
-
-- 源码和 `db.sqlite` 都不进镜像，运行时把仓库挂到 `/app`；不要 `COPY . /app`。
-- 默认 `APP_MODE=dev`（Vite HMR + run.py 5001）；`prod` 才 `vite build` + gunicorn。
-- `web/node_modules` 与 `/var/lib/learneveryday` 必须是命名卷，不能映射宿主机目录（macOS↔Linux 二进制不兼容）。
-- 依赖：`requirements.txt` 变 → 启动自动 pip install；`package.json` 变 → `docker restart` 触发 npm ci。换源只改 ARG（`PIP_INDEX_URL` / `NPM_REGISTRY` / `APT_MIRROR`），别手写 sources 文件。纯 docker 命令见 README。
-
-## 已知边界
-
-默认账号 `admin/admin123`（首次登录提醒改密）；浏览器 TTS 离线不可用，需稳定发音就配 `audio_url`；SQLite 并发写有限（已开 WAL + 15s timeout）。

@@ -20,6 +20,11 @@ DEFAULTS = {
     "english_word_choice": 2,  # 看中文选英文
     "english_meaning_choice": 2,  # 看英文选中文
     "english_sentence_count": 1,  # 单词组句
+    # —— 每日出题难度比例：5 档（容易/较易/中等/较难/困难），合计必须 100，0 = 当天不出该难度 ——
+    # 只作用在新题上；到期复习与错题重练不按比例。英语音标没有难度标签，不参与。
+    "difficulty_chinese": [10, 40, 30, 15, 5],
+    "difficulty_math": [10, 40, 30, 15, 5],
+    "difficulty_english": [10, 40, 30, 15, 5],
     # 其它
     "retry_count": 2,  # 每天插在最前面的错题重练条数
     "redeem_interval_days": 0,  # 兑换间隔（天）：距上次兑换成功需隔几天才能再兑，0 不限制
@@ -55,6 +60,35 @@ DEFAULTS = {
 }
 
 SECRET_KEYS = ("ai_api_key", "tts_access_token")
+
+# 难度比例配置：键 → 学科名（后台保存校验、出错提示用）
+DIFFICULTY_KEYS = ("difficulty_chinese", "difficulty_math", "difficulty_english")
+DIFFICULTY_LABELS = {"difficulty_chinese": "语文", "difficulty_math": "数学", "difficulty_english": "英语"}
+DIFFICULTY_TOTAL = 100
+
+
+def clean_difficulty(value):
+    """校验难度比例：必须是 5 个 0~100 的整数且合计 100。
+
+    返回 ``(True, [5 个 int])`` 或 ``(False, 错误提示)``。
+    """
+    if not isinstance(value, (list, tuple)) or len(value) != 5:
+        return False, "难度比例必须是 5 个数（容易 / 较易 / 中等 / 较难 / 困难）"
+    nums = []
+    for item in value:
+        try:
+            num = int(item)
+            if isinstance(item, (str, float)) and float(item) != num:
+                raise ValueError
+        except (TypeError, ValueError):
+            return False, "难度比例只能填 0~100 的整数"
+        if num < 0 or num > DIFFICULTY_TOTAL:
+            return False, "难度比例只能填 0~100 的整数"
+        nums.append(num)
+    if sum(nums) != DIFFICULTY_TOTAL:
+        return False, f"五个难度的比例合计必须是 {DIFFICULTY_TOTAL}，当前是 {sum(nums)}"
+    return True, nums
+
 
 _cache = {}
 

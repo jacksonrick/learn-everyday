@@ -992,12 +992,24 @@ def settings_get():
 @jwt_required()
 def settings_put():
     data = request.get_json(silent=True) or {}
+    # 先整体校验，任何一项不合法就整批拒绝——别存一半留一半
+    cleaned = {}
     for key, value in data.items():
         # 只认 DEFAULTS 里声明过的键，已下线的配置项（每日新字/复习字等）直接忽略
         if key not in settings_svc.DEFAULTS:
             continue
         if key.endswith("_masked") or key.endswith("_set"):
             continue
+        if key in settings_svc.DIFFICULTY_KEYS:
+            passed, result = settings_svc.clean_difficulty(value)
+            if not passed:
+                label = settings_svc.DIFFICULTY_LABELS.get(key, key)
+                return fail("invalid_difficulty", f"{label}难度比例：{result}")
+            cleaned[key] = result
+            continue
+        cleaned[key] = value
+
+    for key, value in cleaned.items():
         if key in settings_svc.SECRET_KEYS:
             text = str(value or "").strip()
             # 留空或原样提交掩码时视为「不修改」

@@ -57,6 +57,14 @@ def _num(key: str) -> int:
         return 0
 
 
+def _weights(subject: str) -> tuple[float, ...]:
+    """该学科今天新题的难度权重：后台「系统设置 → 难度」按学科配置（5 档合计 100）。
+
+    配成 0 的档整档不出；到期复习与错题重练不按比例。
+    """
+    return level.weights(get_setting(f"difficulty_{subject}"))
+
+
 def _json_list(value):
     try:
         data = json.loads(value or "[]")
@@ -88,7 +96,7 @@ def _options(correct, pool, rng, size=4):
 def _pick_unlearned(model, learned: set, n: int, rng, weights=None, id_attr: str = "id"):
     """从全库挑 N 条还没学过的（语文/英语不跟年级学期走）。
 
-    挑选按等级权重分配：默认全库固定 10/40/30/15/5，按孩子年级取题时传 ``weights``。
+    挑选按后台配置的难度比例分配（``weights``）；配成 0 的档不出。
     复习题不按比例——该复习的必须复习。
     """
     rows = [r for r in model.query.all() if getattr(r, id_attr) not in learned]
@@ -97,9 +105,13 @@ def _pick_unlearned(model, learned: set, n: int, rng, weights=None, id_attr: str
     return level.split(rows, n, rng, weights=weights)
 
 
-def _pick_learned(model, learned: set, used: set, n: int, rng, id_attr: str = "id"):
-    """从学过的条目里随机补几条（当前出题不再用「复习池」，保留给以后扩展）。"""
-    rows = [r for r in model.query.all() if getattr(r, id_attr) in learned and getattr(r, id_attr) not in used]
+def _pick_learned(model, learned: set, used: set, n: int, rng, weights=None, id_attr: str = "id"):
+    """从学过的条目里补几条（当前出题不再用「复习池」，保留给以后扩展）。"""
+    rows = [
+        r
+        for r in level.allowed_only(model.query.all(), weights)
+        if getattr(r, id_attr) in learned and getattr(r, id_attr) not in used
+    ]
     if not rows or n <= 0:
         return []
     return rng.sample(rows, min(n, len(rows)))
@@ -125,41 +137,6 @@ def _due_rows(model, child, subject: str, item_type: str, limit: int, today: str
         if len(rows) >= limit:
             break
     return rows
-
-
-def _center(child) -> str:
-    """孩子年级折算出的难度中心（三年级 = 较易）。语文英语全库取题时以它为峰值。"""
-    return level.from_grade(getattr(child, "grade_id", None))
-
-
-def _recent_accuracy(child, subject: str, today: str, days: int = 3):
-    """最近几天的平均分；不足两天不判断（样本太少容易来回跳）。"""
-    rows = (
-        DailyTask.query.filter(
-            DailyTask.child_id == child.id,
-            DailyTask.subject == subject,
-            DailyTask.date < today,
-            DailyTask.status == "done",
-        )
-        .order_by(DailyTask.date.desc())
-        .limit(days)
-        .all()
-    )
-    if len(rows) < 2:
-        return None
-    return sum((row.score or 0) for row in rows) / len(rows)
-
-
-def _math_center(child, today: str) -> str:
-    """数学按最近正确率把难度中心上下挪一档：连续高分抬一档，连续低分降一档。"""
-    avg = _recent_accuracy(child, "math", today)
-    if avg is None:
-        return _center(child)
-    if avg >= 92:
-        return level.shift(_center(child), 1)
-    if avg <= 65:
-        return level.shift(_center(child), -1)
-    return _center(child)
 
 
 def _review_cap(total: int, backlog: int) -> int:
@@ -233,12 +210,14 @@ def _fill_word(row, by_char):
     return None
 
 
-def _fill_pairs(all_chars, learned, read_ids, by_char, rng, n=5, due_ids=frozenset()):
+def _fill_pairs(all_chars, learned, read_ids, by_char, rng, n=5, due_ids=frozenset(), weights=None):
     """选出 n 个（字, 目标词, 答案字）。
 
     名额分三段：前半给「今天刚认过的字」（先教后练，刚看完字形就用来组词），
-    接着给「到期该复习的字」，最后才是其它学过的字；都不够才兜底全库。
+    接着给「到期该复习的字」，最后才是其它学过的字；都不够才兜底全库（封顶一半）。
     已学字太少时（刚起步）把名额全给今天的认读字——那时候也没什么可复习的。
+
+    难度按后台配置的比例取：每档配额内保持上面的先后顺序，配成 0 的档不出。
     """
     def collect(rows):
         rng.shuffle(rows)
@@ -256,17 +235,11 @@ def _fill_pairs(all_chars, learned, read_ids, by_char, rng, n=5, due_ids=frozens
 
     # 已学字不够多的时候，先保证今天的认读字都能练到
     taught_cap = n if len(known) < n else max(1, n // 2)
-    picked = collect(taught)[:taught_cap]
-    if len(picked) < n:
-        picked += collect(due)[: n - len(picked)]
-    if len(picked) < n:
-        picked += collect(rest)[: n - len(picked)]
-    if len(picked) < n:
-        used = {p[0].id for p in picked}
-        extra = [c for c in all_chars if c.id not in used and c.id not in read_ids]
-        budget = max(1, n // 2)
-        picked += collect(extra)[: min(budget, n - len(picked))]
-    return picked
+    ordered = collect(taught)[:taught_cap] + collect(due) + collect(rest)
+    queued = {p[0].id for p in ordered}
+    extra = [c for c in all_chars if c.id not in queued and c.id not in read_ids]
+    ordered += collect(extra)[: max(1, n // 2)]
+    return level.take_by_quota(ordered, n, weights, level_of=lambda pair: getattr(pair[0], "level", ""))
 
 
 def _fill_options(answer, char, word, by_char, char_tuple, word_set, rng, size=4):
@@ -372,7 +345,7 @@ def _build_chinese(child, today, rng):
     if not all_chars:
         return {"subject": "chinese", "items": []}
 
-    weights = level.ratios_for(_center(child))
+    weights = _weights("chinese")
     learned = srs.learned_ids(child.id, "chinese", "char")
     backlog = srs.backlog(child.id, "chinese", "char", today)
     rev_cap = _review_cap(read_n, backlog)
@@ -387,7 +360,7 @@ def _build_chinese(child, today, rng):
             read_chars += _pick_unlearned(ChineseChar, used, read_n - len(read_chars), rng, weights)
         if len(read_chars) < read_n:
             used = {c.id for c in read_chars}
-            read_chars += _pick_learned(ChineseChar, learned, used, read_n - len(read_chars), rng)
+            read_chars += _pick_learned(ChineseChar, learned, used, read_n - len(read_chars), rng, weights)
     read_ids = {c.id for c in read_chars}
 
     items = []
@@ -418,7 +391,7 @@ def _build_chinese(child, today, rng):
 
     # 补全词语：题字照常给出来，答案换成词里的另一个字。
     # 「花 ＿」选“朵”，四个选项都是同音字，光对字形对不出来，必须知道这个词怎么组。
-    fill_pairs = _fill_pairs(all_chars, learned, read_ids, by_char, rng, n=word_n, due_ids=due_ids)
+    fill_pairs = _fill_pairs(all_chars, learned, read_ids, by_char, rng, n=word_n, due_ids=due_ids, weights=weights)
     for c, word, answer in fill_pairs:
         items.append(
             {
@@ -445,13 +418,21 @@ def _build_chinese(child, today, rng):
         known = [c for c in all_chars if c.id in learned and c.id not in read_ids]
         due_known = [c for c in known if c.id in due_ids]
         rest_known = [c for c in known if c.id not in due_ids]
-        candidates = [c for c in taught + due_known + rest_known if c.id not in fill_ids]
-        rng.shuffle(candidates)
-        if len(candidates) < pinyin_n:
-            spare = [c for c in all_chars if c.id not in read_ids and c.id not in fill_ids and c not in candidates]
-            rng.shuffle(spare)
-            candidates += spare
-        for c, options in _pinyin_pairs(candidates, all_chars, rng, pinyin_n):
+        for segment in (taught, due_known, rest_known):
+            rng.shuffle(segment)
+        ordered = [c for c in taught + due_known + rest_known if c.id not in fill_ids]
+        spare = [c for c in all_chars if c.id not in read_ids and c.id not in fill_ids and c not in ordered]
+        rng.shuffle(spare)
+        ordered += spare
+        # 难度按后台配置的比例取，配成 0 的档不出；个别字凑不出 3 个干扰项会被跳过，
+        # 所以配额取完还差几道时，再从剩下允许的档里补
+        candidates = level.take_by_quota(ordered, pinyin_n, weights)
+        pairs = _pinyin_pairs(candidates, all_chars, rng, pinyin_n)
+        if len(pairs) < pinyin_n:
+            used_ids = {c.id for c, _ in pairs}
+            more = [c for c in level.allowed_only(ordered, weights) if c.id not in used_ids]
+            pairs += _pinyin_pairs(more, all_chars, rng, pinyin_n - len(pairs))
+        for c, options in pairs:
             items.append(
                 {
                     "item_id": len(items) + 1,
@@ -488,9 +469,11 @@ def _build_poem(child, today, rng, exclude=(), weights=None):
     所以这里不再让「到期复习」插队——那会让孩子连着几天背同一首。
     背过没背过由 SRS 记录判断（背诵提交时写），一轮背完之后按首次进入队列的
     先后顺序（``srs_item.id`` 升序）重来一遍，谁最久没见就先背谁。
+
+    难度按后台配置的比例挑；配成 0 的档不出诗。
     """
     learned = srs.learned_ids(child.id, "chinese", "poem")
-    pool = [p for p in Poem.query.all() if p.id not in exclude]
+    pool = level.allowed_only([p for p in Poem.query.all() if p.id not in exclude], weights)
     if not pool:
         return None
 
@@ -539,7 +522,7 @@ def _build_math(child, today, rng):
     """数学：计算题 N 道 + 应用题 N 道，数量由后台分别配置，0 可关闭。"""
     calc_n = _num("math_calc")
     app_n = _num("math_app")
-    weights = level.ratios_for(_math_center(child, today))
+    weights = _weights("math")
 
     # 最近三天出过的题不再出：数学题每天现算，不挡一下会天天撞同一道
     recent = _recent_items(child.id, "math", today, 3)
@@ -555,9 +538,11 @@ def _build_math(child, today, rng):
     apps = level.split(fresh_apps, min(len(fresh_apps), app_n), rng, weights=weights)
 
     # 计算题同样只取同年级同学期的规则；该学期一条都没配时退到本年级其他学期，
-    # 避免孩子当天一道口算题都没有。
+    # 避免孩子当天一道口算题都没有。配成 0 的难度档整档不出（补题也不会拿它顶数）。
     grade_rules = MathRule.query.filter_by(grade_id=child.grade_id).all()
-    rules = [r for r in grade_rules if (r.term or "").strip() == term] or grade_rules
+    rules = level.allowed_only(
+        [r for r in grade_rules if (r.term or "").strip() == term] or grade_rules, weights
+    )
 
     gen_total = calc_n
     items = []
@@ -779,7 +764,7 @@ def _build_english(child, today, rng):
     meaning_choice_n = _num("english_meaning_choice")
     sentence_n = _num("english_sentence_count")
 
-    weights = level.ratios_for(_center(child))
+    weights = _weights("english")
     all_words = EnglishWord.query.all()
     learned = srs.learned_ids(child.id, "english", "word") if all_words else set()
 
@@ -803,7 +788,7 @@ def _build_english(child, today, rng):
                 read_words += _pick_unlearned(EnglishWord, used, read_limit - len(read_words), rng, weights)
             if len(read_words) < read_limit:
                 used = {w.id for w in read_words}
-                read_words += _pick_learned(EnglishWord, learned, used, read_limit - len(read_words), rng)
+                read_words += _pick_learned(EnglishWord, learned, used, read_limit - len(read_words), rng, weights)
 
         for w in read_words:
             read_ids.add(w.id)
@@ -867,7 +852,8 @@ def _build_english(child, today, rng):
             )
 
     # 3) 词义选择：看中文选英文 N 道 + 看英文选中文 N 道，题型顺序打乱；
-    # 学过的词优先（到期的排最前），没学过的只在题量不够时补位
+    # 学过的词优先（到期的排最前），没学过的只在题量不够时补位。
+    # 难度按后台配置的比例取，配成 0 的档不出；配额内保持上面的先后顺序。
     if all_words and word_choice_n + meaning_choice_n > 0:
         pool = [w for w in all_words if w.id not in read_ids and w.meaning]
         due_word_ids = {r.id for r in _due_rows(EnglishWord, child, "english", "word", word_choice_n + meaning_choice_n, today)}
@@ -877,11 +863,11 @@ def _build_english(child, today, rng):
         rng.shuffle(due_pool)
         rng.shuffle(known_pool)
         rng.shuffle(new_pool)
-        pool = due_pool + known_pool + new_pool
 
         plan = ["word_choice"] * word_choice_n + ["meaning_choice"] * meaning_choice_n
         rng.shuffle(plan)
-        for w, mode in zip(pool[: len(plan)], plan):
+        pool = level.take_by_quota(due_pool + known_pool + new_pool, len(plan), weights)
+        for w, mode in zip(pool, plan):
             if mode == "word_choice":
                 # 看中文选英文：题目问的就是这个单词，所以任何「含单词本身」的字段都不能下发
                 # （word / phonetic / audio_url / example 里都有答案），否则题目上直接把答案印出来。

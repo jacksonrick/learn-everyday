@@ -2,13 +2,14 @@
 
 5 档：容易 / 较易 / 中等 / 较难 / 困难。
 
-比例有两种取法，都只作用在**新题**上（复习题、错题重练不受限制——该复习的必须复习）：
+比例由后台「系统设置 → 每日任务量与积分 → 难度」按学科配置：5 个数，合计 100，
+``weights()`` 把它折成归一化权重。``RATIOS`` = 10/40/30/15/5 只是没配时的兜底。
 
-- ``RATIOS`` = 10/40/30/15/5：全库固定分布，用于没有年级参照的场景；
-- ``ratios_for(center)``：以某一档为峰值的钟形分布，语文英语按孩子年级折算的档位取中心，
-  三年级的孩子就不会有一大截五、六年级的字词混进来。
+三条铁律：
 
-某个档的题库空了（比如只导入了低年级的字），配额自动让给其它档，不会少题。
+- 比例只作用在**新题**上（到期复习、错题重练不按比例——该复习的必须复习）；
+- 配成 0 的档**整档不出**，补题时也不会拿它顶数；
+- 某个档的题库空了，配额自动让给其它允许的档，不会少题。
 """
 
 from __future__ import annotations
@@ -16,10 +17,6 @@ from __future__ import annotations
 LEVELS = ("容易", "较易", "中等", "较难", "困难")
 RATIOS = (0.10, 0.40, 0.30, 0.15, 0.05)
 DEFAULT_LEVEL = "中等"
-
-# 以中心档为 1.0，往外逐级衰减；用于「按孩子年级取题」，归一化后当权重用。
-# 中心档拿最多，下一档次之，越远越少——既要复习巩固，也要有一点点挑战。
-CENTER_WEIGHTS = (1.0, 0.75, 0.40, 0.18, 0.07)
 
 # 教材年级 → 等级。数据包里的 grade 原本是「几年级」，导入时按这张表折算难度。
 GRADE_LEVEL = {1: "容易", 2: "容易", 3: "较易", 4: "中等", 5: "较难", 6: "困难"}
@@ -38,26 +35,32 @@ def from_grade(grade) -> str:
         return DEFAULT_LEVEL
 
 
-def shift(value, delta: int) -> str:
-    """把档位上下挪几档（自适应难度用），越界就贴边。"""
-    index = LEVELS.index(normalize(value))
-    try:
-        step = int(delta or 0)
-    except (TypeError, ValueError):
-        step = 0
-    return LEVELS[max(0, min(len(LEVELS) - 1, index + step))]
+def weights(raw) -> tuple[float, ...]:
+    """把后台配的 5 个数（合计 100）折成和为 1 的权重；脏值回落 ``RATIOS``。"""
+    if not isinstance(raw, (list, tuple)) or len(raw) != len(LEVELS):
+        return RATIOS
+    nums = []
+    for value in raw:
+        try:
+            nums.append(max(0.0, float(value)))
+        except (TypeError, ValueError):
+            return RATIOS
+    total = sum(nums)
+    if total <= 0:
+        return RATIOS
+    return tuple(x / total for x in nums)
 
 
-def ratios_for(center) -> tuple[float, ...]:
-    """以 ``center`` 档为峰值的权重（和为 1），越远离中心越少。
+def allowed_levels(weights=None) -> tuple[str, ...]:
+    """权重 > 0 的档：这些档今天可以出题。"""
+    w = tuple(weights or RATIOS)
+    return tuple(lv for lv, x in zip(LEVELS, w) if x > 0)
 
-    三年级孩子（center=较易）拿到的大致是 24/33/24/13/6：
-    一半以上是本年级及以下，往上探的只占三成不到。
-    """
-    pos = LEVELS.index(normalize(center))
-    raw = [CENTER_WEIGHTS[abs(i - pos)] for i in range(len(LEVELS))]
-    total = sum(raw) or 1.0
-    return tuple(x / total for x in raw)
+
+def allowed_only(pool, weights=None, attr: str = "level") -> list:
+    """丢掉权重为 0 的档——配成 0 的难度当天一道都不出。"""
+    keep = set(allowed_levels(weights))
+    return [row for row in (pool or []) if normalize(getattr(row, attr, "")) in keep]
 
 
 def allocate(n: int, weights=None) -> dict[str, int]:
@@ -79,9 +82,10 @@ def allocate(n: int, weights=None) -> dict[str, int]:
 def split(pool, n: int, rng, attr: str = "level", weights=None) -> list:
     """按比例从 pool 里挑 n 条。
 
-    某一个档不够时，用剩下的（含认不出等级的）补足，保证挑出来的条数不变。
+    某一个档不够时，用剩下的（不含权重为 0 的档）补足，保证挑出来的条数不变。
     """
-    pool = list(pool or [])
+    weights = tuple(weights or RATIOS)
+    pool = allowed_only(list(pool or []), weights, attr)
     n = int(n or 0)
     if n <= 0 or not pool:
         return []
@@ -109,14 +113,55 @@ def split(pool, n: int, rng, attr: str = "level", weights=None) -> list:
 
 def choose(rng, weights=None) -> str:
     """按权重随机选一个等级，用于每天只出 1 道的题（古诗、句子）。"""
-    return rng.choices(LEVELS, weights=tuple(weights or RATIOS), k=1)[0]
+    w = tuple(weights or RATIOS)
+    if sum(w) <= 0:
+        w = RATIOS
+    return rng.choices(LEVELS, weights=w, k=1)[0]
 
 
 def pick_one(pool, rng, attr: str = "level", weights=None):
     """先按比例定档，再从该档里随机挑一条；该档为空就全池随机。"""
-    pool = list(pool or [])
+    weights = tuple(weights or RATIOS)
+    pool = allowed_only(list(pool or []), weights, attr)
     if not pool:
         return None
     want = choose(rng, weights)
     rows = [r for r in pool if normalize(getattr(r, attr, "")) == want]
     return rng.choice(rows or pool)
+
+
+def take_by_quota(candidates, n: int, weights=None, level_of=None, attr: str = "level") -> list:
+    """从**已按优先级排好序**的候选里按比例取 n 条。
+
+    每档先按配额取（配额内保持候选原有顺序，所以「先教后练」不被比例打乱），
+    某档配额取不满时用剩下允许的档按顺序补足；权重为 0 的档整档跳过。
+
+    ``level_of(item)`` 用于候选不是题库行的情况（比如 (字, 词, 答案) 三元组）。
+    """
+    n = int(n or 0)
+    rows = list(candidates or [])
+    if n <= 0 or not rows:
+        return []
+    w = tuple(weights or RATIOS)
+    if level_of is None:
+        def level_of(row):
+            return getattr(row, attr, "")
+
+    quotas = allocate(n, w)
+    taken = {lv: 0 for lv in LEVELS}
+    picked: list = []
+    rest: list = []
+    for row in rows:
+        lv = normalize(level_of(row))
+        if w[LEVELS.index(lv)] <= 0:
+            continue
+        if taken[lv] < quotas[lv]:
+            taken[lv] += 1
+            picked.append(row)
+            if len(picked) >= n:
+                break
+        else:
+            rest.append(row)
+    if len(picked) < n:
+        picked.extend(rest[: n - len(picked)])
+    return picked[:n]
